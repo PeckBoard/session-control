@@ -358,6 +358,8 @@ fn pickers_route() -> Result<Value, String> {
 }
 
 /// Monotonic-enough id: an atomic counter plus the stored clock second.
+/// The counter is per instance; `create_orchestrator` makes it unique by
+/// checking for an existing record under the engine lease.
 fn new_id() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(1);

@@ -1,0 +1,627 @@
+{
+  "id": "session-control",
+  "name": "Session Control",
+  "version": "1.0.0",
+  "description": "Control and orchestrate Peckboard sessions: interrupt, terminate, clear, send messages/images, plus goal-driven orchestrators that schedule, watch, and direct other sessions autonomously.",
+  "concurrency": 4,
+  "capabilities": [
+    "store",
+    "sessions-read",
+    "sessions-control",
+    "sessions-orchestrate",
+    "sessions-write",
+    "questions",
+    "models",
+    "projects",
+    "user-authority"
+  ],
+  "hooks": [
+    "mcp.tool.invoke",
+    "timer.tick",
+    "session.agent.ended",
+    "session.message.before",
+    "http.request.before",
+    "http.request.authed"
+  ],
+  "mcp_tools": [
+    {
+      "name": "interrupt_session",
+      "description": "Stop another session's in-flight agent turn (cancel the current run) without deleting the session or its history. Same-folder targets run immediately; cross-folder targets ask the user (Approve once / Approve always / Deny) and return status awaiting_approval until answered — then re-call with the same session_id. Discover ids with find_session / list_sessions.",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "session_id": {
+            "description": "The session to interrupt.",
+            "type": "string"
+          }
+        },
+        "required": ["session_id"],
+        "type": "object"
+      }
+    },
+    {
+      "name": "terminate_agent",
+      "description": "Kill another session's long-lived agent process. Unlike interrupt (which stops the current turn), this tears the process down entirely; the next message to that session starts a fresh agent. The transcript is preserved. Same-folder immediate; cross-folder asks Approve once / Always / Deny.",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "session_id": {
+            "description": "The session whose agent to terminate.",
+            "type": "string"
+          }
+        },
+        "required": ["session_id"],
+        "type": "object"
+      }
+    },
+    {
+      "name": "clear_session",
+      "description": "Wipe another session: cancel any running turn, delete its entire event history and todos, drop its attachments, and reset its conversation so it starts fresh. Destructive and irreversible. Same-folder immediate; cross-folder asks Approve once / Always / Deny.",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "session_id": {
+            "description": "The session to clear.",
+            "type": "string"
+          }
+        },
+        "required": ["session_id"],
+        "type": "object"
+      }
+    },
+    {
+      "name": "set_session_model",
+      "description": "Switch an existing session to another model (provider-prefixed id, e.g. \"claude:claude-fable-5-2\"). Takes effect on its next turn; a running turn finishes on the current model. Only within the same provider and account: crossing them needs a context handover, which the user starts from that session's Model menu. Same-folder immediate; cross-folder asks Approve once / Always / Deny.",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "model": {
+            "description": "The model id to switch to (from list_models).",
+            "type": "string"
+          },
+          "session_id": {
+            "description": "The session to switch.",
+            "type": "string"
+          }
+        },
+        "required": ["session_id", "model"],
+        "type": "object"
+      }
+    },
+    {
+      "name": "send_message",
+      "description": "Deliver a text message to another session as if it were a user message, and resume that session. Same-folder immediate; cross-folder asks Approve once / Always / Deny (re-call after the user answers).",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "session_id": {
+            "description": "The session to message.",
+            "type": "string"
+          },
+          "text": {
+            "description": "The message text to deliver.",
+            "type": "string"
+          }
+        },
+        "required": ["session_id", "text"],
+        "type": "object"
+      }
+    },
+    {
+      "name": "send_image",
+      "description": "Deliver an image to another session as an attachment on a (resumed) user message, with an optional caption. Same-folder immediate; cross-folder asks Approve once / Always / Deny.",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "caption": {
+            "description": "Optional text delivered alongside the image.",
+            "type": "string"
+          },
+          "filename": {
+            "description": "Optional file name for the attachment (default \"image\").",
+            "type": "string"
+          },
+          "image_base64": {
+            "description": "The image bytes, base64-encoded (standard, not data-URL).",
+            "type": "string"
+          },
+          "mime_type": {
+            "description": "The image mime type, e.g. \"image/png\" or \"image/jpeg\".",
+            "type": "string"
+          },
+          "session_id": {
+            "description": "The session to send the image to.",
+            "type": "string"
+          }
+        },
+        "required": ["session_id", "image_base64", "mime_type"],
+        "type": "object"
+      }
+    },
+    {
+      "name": "read_session",
+      "description": "Read another session's recent events — user messages, agent text, tool calls and their errors — so you can see what it actually did, including sessions in OTHER folders that read_worker_session reports as not found. Same-folder immediate; cross-folder asks Approve once / Always / Deny and returns status awaiting_approval until answered, then re-call with the same session_id. You can only read sessions your own user may see (your chats, board-attached worker/expert sessions, or anything if you are an admin). Discover ids with find_session.",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "last_n": {
+            "description": "Events to return from the tail (default 50, max 200).",
+            "type": "integer"
+          },
+          "session_id": {
+            "description": "The session to read.",
+            "type": "string"
+          }
+        },
+        "required": ["session_id"],
+        "type": "object"
+      }
+    },
+    {
+      "name": "find_session",
+      "description": "List sessions anywhere in this Peckboard instance -- every folder and project -- so you can resolve a target for the other session-control tools. Discovery does not require approval; acting on a cross-folder match does. Returns session_id, name, folder_id, project_id, conversation_id, model, worker/expert flags, card_id, and last_activity, newest first. Optional 'query' filters by case-insensitive substring.",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "query": {
+            "description": "Optional case-insensitive substring to match against session id, name, conversation_id, model, or folder_id. Omit to list every session.",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
+    {
+      "name": "create_session",
+      "description": "Create a new session in your folder when more work is required, optionally wearing a hat (a named scope of responsibility written into its system prompt). When you are an orchestrator brain session the new session is auto-watched — you are re-engaged when its turns end — and it counts against your max_sessions_created cap. Send it work with send_message. The voice assistant may pass folder_path to create it in any folder (registered on first use).",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "folder_id": {
+            "description": "Voice assistant only: id of an existing folder (from list_folders) to create the session in. Other callers always create in their own folder.",
+            "type": "string"
+          },
+          "folder_name": {
+            "description": "Display name if folder_path has to be registered (default: its last path segment).",
+            "type": "string"
+          },
+          "folder_path": {
+            "description": "Voice assistant only: absolute path of the folder to create the session in (registered, and the directory created, if missing). Wins over folder_id.",
+            "type": "string"
+          },
+          "hat": {
+            "description": "Optional hat name, e.g. \"QA\", \"Frontend\", \"Reviewer\".",
+            "type": "string"
+          },
+          "model": {
+            "description": "Optional model id (provider-prefixed, e.g. \"claude:...\"); defaults to the instance default.",
+            "type": "string"
+          },
+          "name": {
+            "description": "Display name for the new session.",
+            "type": "string"
+          },
+          "responsibilities": {
+            "description": "What the hat covers — required to be meaningful when 'hat' is set.",
+            "type": "string"
+          }
+        },
+        "required": ["name"],
+        "type": "object"
+      }
+    },
+    {
+      "name": "assign_hat",
+      "description": "Give a session a hat: a named scope of responsibility written into its system prompt (takes effect on its next turn). Use it to divide a goal between sessions — e.g. \"Backend\", \"QA\", \"Docs\" — so each stays inside its mandate.",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "hat": {
+            "description": "The hat name.",
+            "type": "string"
+          },
+          "responsibilities": {
+            "description": "The scope of responsibility this hat covers.",
+            "type": "string"
+          },
+          "session_id": {
+            "description": "The session to assign the hat to.",
+            "type": "string"
+          }
+        },
+        "required": ["session_id", "hat", "responsibilities"],
+        "type": "object"
+      }
+    },
+    {
+      "name": "watch_session",
+      "description": "Orchestrator brains only: add a session to your watch list, so you are re-engaged whenever its agent turn ends.",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "session_id": {
+            "description": "The session to watch.",
+            "type": "string"
+          }
+        },
+        "required": ["session_id"],
+        "type": "object"
+      }
+    },
+    {
+      "name": "unwatch_session",
+      "description": "Orchestrator brains only: remove a session from your watch list (including auto-watched created sessions).",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "session_id": {
+            "description": "The session to stop watching.",
+            "type": "string"
+          }
+        },
+        "required": ["session_id"],
+        "type": "object"
+      }
+    },
+    {
+      "name": "list_managed_sessions",
+      "description": "Orchestrator brains only: your watched + created sessions with their hats, busy state, and your current goal status. Use it to decide what needs attention before acting.",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {},
+        "required": [],
+        "type": "object"
+      }
+    },
+    {
+      "name": "update_goal_status",
+      "description": "Orchestrator brains only: report progress on your goal. 'state' is in_progress | blocked | done; 'eta_minutes' — your estimate of minutes until the ENTIRE requirements are implemented — is REQUIRED while not done (re-estimate on every call; it is shown to the user with drift over time). state=done stops the autonomy watchdog: call it only when every requirement is implemented and verified.",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "eta_minutes": {
+            "description": "Estimated minutes until the entire goal is done. Required unless state=done.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "note": {
+            "description": "One-line status note shown on the Orchestrators page.",
+            "type": "string"
+          },
+          "percent": {
+            "description": "Optional completion percentage.",
+            "maximum": 100,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "state": {
+            "description": "Goal state.",
+            "enum": ["in_progress", "blocked", "done"],
+            "type": "string"
+          }
+        },
+        "required": ["state"],
+        "type": "object"
+      }
+    },
+    {
+      "name": "orchestrator_report",
+      "description": "Orchestrator brains only: log a one-line summary of what you just did. Shown in the Orchestrators page activity feed — call it after every burst of work so the user can follow along.",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "summary": {
+            "description": "What you did, one line.",
+            "type": "string"
+          }
+        },
+        "required": ["summary"],
+        "type": "object"
+      }
+    },
+    {
+      "name": "orchestrator_list",
+      "description": "Read-only. Every session-control orchestrator (goal-driven autonomous agents shown on the Orchestrators page) as a compact summary: id, name, enabled/paused, goal state + percent + ETA, model, folder, brain session id + busy flag, watched/created session counts, fires, actions, last error. Use orchestrator_get for the full record.",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {},
+        "required": [],
+        "type": "object"
+      }
+    },
+    {
+      "name": "orchestrator_get",
+      "description": "Read-only. The full record of one orchestrator: goal, trigger prompt, goal status + ETA history, standards, schedule, watchdog, cooldown, caps, watch lists, hats, created sessions, stats, activity log, and brain_busy.",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "description": "Orchestrator id (from orchestrator_list).",
+            "type": "string"
+          }
+        },
+        "required": ["id"],
+        "type": "object"
+      }
+    },
+    {
+      "name": "orchestrator_create",
+      "description": "Create an orchestrator — a goal-driven config whose brain session autonomously drives the goal to completion (same fields, defaults, and validation as the Orchestrators page's New form). ALWAYS asks the user (Approve once / Deny) and returns status awaiting_approval until they answer; then re-call with the SAME arguments to get the created record. folder_id defaults to your folder.",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "auto_watch_created": {
+            "description": "Auto-watch sessions the brain creates (default true).",
+            "type": "boolean"
+          },
+          "cooldown_secs": {
+            "description": "Minimum seconds between fires (default 60).",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "enabled": {
+            "description": "Enabled (default true). Re-enabling clears backoff state.",
+            "type": "boolean"
+          },
+          "every_minutes": {
+            "description": "Schedule: fire every N minutes; null/0 = off (default off).",
+            "minimum": 0,
+            "type": ["integer", "null"]
+          },
+          "folder_id": {
+            "description": "Folder the brain session lives in.",
+            "type": "string"
+          },
+          "goal": {
+            "description": "The requirements / instructions the orchestrator drives to completion.",
+            "type": "string"
+          },
+          "max_fires_per_hour": {
+            "description": "Hourly fire cap (default 12, floor 1).",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "max_sessions_created": {
+            "description": "Cap on sessions the brain may create (default 10).",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "model": {
+            "description": "Brain model id, provider-prefixed (e.g. \"claude:...\"); empty = instance default.",
+            "type": "string"
+          },
+          "name": {
+            "description": "Display name (must not be blank).",
+            "type": "string"
+          },
+          "paused": {
+            "description": "Paused (default false).",
+            "type": "boolean"
+          },
+          "prompt": {
+            "description": "Optional trigger prompt template. Vars: {{trigger}} {{goal}} {{eta}} {{pending}} {{standards}} {{session_name}} {{outcome}} {{watched_busy_count}}.",
+            "type": "string"
+          },
+          "standards": {
+            "additionalProperties": false,
+            "description": "Standards the brain enforces (each defaults true; custom defaults empty).",
+            "properties": {
+              "custom": {
+                "type": "string"
+              },
+              "dev": {
+                "type": "boolean"
+              },
+              "testing": {
+                "type": "boolean"
+              },
+              "ux": {
+                "type": "boolean"
+              }
+            },
+            "type": "object"
+          },
+          "watch_folders": {
+            "description": "Folder ids to watch (replaces the list).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "watch_sessions": {
+            "description": "Session ids whose idle transitions fire the orchestrator (replaces the list).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "watchdog_minutes": {
+            "description": "Autonomy watchdog minutes, 0 = off (default 15).",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": ["name"],
+        "type": "object"
+      }
+    },
+    {
+      "name": "orchestrator_update",
+      "description": "Partially update an orchestrator: only the fields you pass change (page validation applies); returns the updated record. Changes that widen what it does — goal, prompt, model, folder, watch lists, enabled=true, paused=false, raising a cap — or any change made by ANOTHER orchestrator's brain ask the user (Approve once / Deny) and return status awaiting_approval; re-call with the SAME arguments after they answer. Renaming, disabling, pausing, schedule/standards tweaks, and lowering caps apply immediately.",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "auto_watch_created": {
+            "description": "Auto-watch sessions the brain creates (default true).",
+            "type": "boolean"
+          },
+          "cooldown_secs": {
+            "description": "Minimum seconds between fires (default 60).",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "enabled": {
+            "description": "Enabled (default true). Re-enabling clears backoff state.",
+            "type": "boolean"
+          },
+          "every_minutes": {
+            "description": "Schedule: fire every N minutes; null/0 = off (default off).",
+            "minimum": 0,
+            "type": ["integer", "null"]
+          },
+          "folder_id": {
+            "description": "Folder the brain session lives in.",
+            "type": "string"
+          },
+          "goal": {
+            "description": "The requirements / instructions the orchestrator drives to completion.",
+            "type": "string"
+          },
+          "id": {
+            "description": "Orchestrator id to update.",
+            "type": "string"
+          },
+          "max_fires_per_hour": {
+            "description": "Hourly fire cap (default 12, floor 1).",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "max_sessions_created": {
+            "description": "Cap on sessions the brain may create (default 10).",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "model": {
+            "description": "Brain model id, provider-prefixed (e.g. \"claude:...\"); empty = instance default.",
+            "type": "string"
+          },
+          "name": {
+            "description": "Display name (must not be blank).",
+            "type": "string"
+          },
+          "paused": {
+            "description": "Paused (default false).",
+            "type": "boolean"
+          },
+          "prompt": {
+            "description": "Optional trigger prompt template. Vars: {{trigger}} {{goal}} {{eta}} {{pending}} {{standards}} {{session_name}} {{outcome}} {{watched_busy_count}}.",
+            "type": "string"
+          },
+          "standards": {
+            "additionalProperties": false,
+            "description": "Standards the brain enforces (each defaults true; custom defaults empty).",
+            "properties": {
+              "custom": {
+                "type": "string"
+              },
+              "dev": {
+                "type": "boolean"
+              },
+              "testing": {
+                "type": "boolean"
+              },
+              "ux": {
+                "type": "boolean"
+              }
+            },
+            "type": "object"
+          },
+          "watch_folders": {
+            "description": "Folder ids to watch (replaces the list).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "watch_sessions": {
+            "description": "Session ids whose idle transitions fire the orchestrator (replaces the list).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "watchdog_minutes": {
+            "description": "Autonomy watchdog minutes, 0 = off (default 15).",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": ["id"],
+        "type": "object"
+      }
+    },
+    {
+      "name": "orchestrator_delete",
+      "description": "Destructive. Delete an orchestrator so it stops driving its goal and stop its brain session's running agent (same as the page's Delete; the brain session and transcript are kept). Result carries brain_stopped (and brain_stop_error if the stop failed; the delete still happens). ALWAYS asks the user (Approve once / Deny) and returns status awaiting_approval until they answer; then re-call with the same id.",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "description": "Orchestrator id to delete.",
+            "type": "string"
+          }
+        },
+        "required": ["id"],
+        "type": "object"
+      }
+    }
+  ],
+  "routes": {
+    "public": [
+      {
+        "method": "GET",
+        "path": "/plugin-api/v1/orchestrators"
+      }
+    ],
+    "authed": [
+      {
+        "method": "GET",
+        "path": "/api/plugin-ui/session-control/orchestrators"
+      },
+      {
+        "method": "POST",
+        "path": "/api/plugin-ui/session-control/orchestrators"
+      },
+      {
+        "method": "POST",
+        "path": "/api/plugin-ui/session-control/orchestrators/:id"
+      },
+      {
+        "method": "POST",
+        "path": "/api/plugin-ui/session-control/orchestrators/:id/delete"
+      },
+      {
+        "method": "POST",
+        "path": "/api/plugin-ui/session-control/orchestrators/:id/run"
+      },
+      {
+        "method": "POST",
+        "path": "/api/plugin-ui/session-control/orchestrators/:id/dry-run"
+      },
+      {
+        "method": "POST",
+        "path": "/api/plugin-ui/session-control/orchestrators/:id/pause"
+      },
+      {
+        "method": "POST",
+        "path": "/api/plugin-ui/session-control/pause-all"
+      },
+      {
+        "method": "GET",
+        "path": "/api/plugin-ui/session-control/pickers"
+      }
+    ]
+  },
+  "ui": {
+    "items": [
+      {
+        "kind": "sidebar",
+        "icon": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><rect x=\"16\" y=\"16\" width=\"6\" height=\"6\" rx=\"1\"/><rect x=\"2\" y=\"16\" width=\"6\" height=\"6\" rx=\"1\"/><rect x=\"9\" y=\"2\" width=\"6\" height=\"6\" rx=\"1\"/><path d=\"M5 16v-3a1 1 0 0 1 1-1h12a1 1 0 0 1 1 1v3\"/><path d=\"M12 12V8\"/></svg>",
+        "id": "orchestrators",
+        "label": "Orchestrators",
+        "path": "/plugin-api/v1/orchestrators"
+      }
+    ]
+  }
+}

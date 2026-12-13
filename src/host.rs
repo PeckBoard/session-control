@@ -1,25 +1,28 @@
-//! FFI layer: Peckboard core host functions this plugin calls.
+//! Host layer: the Peckboard host functions this plugin calls, through the
+//! component SDK (`peckboard_plugin_sdk::host`).
 //!
-//! Every host function is JSON-string-in / JSON-string-out and returns an
-//! `{"error": "..."}` envelope instead of trapping; [`call_host`] turns that
-//! envelope into an `Err(String)` so tool code can use `?`.
+//! Every host function is JSON in / JSON out; the SDK turns a capability
+//! denial (`"denied: …"`), a failed operation or an `{"error": …}` reply into
+//! `Err(String)`, so tool code can use `?`.
 //!
-//! The FFI exists only on `wasm32` (Extism host imports are unavailable on
-//! the host target used for `cargo test`), so host builds get an
-//! `unimplemented!()` stub the tests never reach.
+//! On `wasm32` each [`HostFn`] is a component import of the interface its
+//! capability names (`manifest.json` `capabilities`). On a native target
+//! (`cargo test`) the SDK routes the same calls to the handler installed
+//! with `peckboard_plugin_sdk::host::mock::set`; tests install [`fake`].
+
+use peckboard_plugin_sdk::host;
 
 /// Which host function a [`call_host`] targets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HostFn {
     InterruptSession,
     TerminateAgent,
     ClearSession,
-    /// Switch an existing session's model from its next turn (0.5.4, needs
-    /// peckboard core with `peckboard_set_session_model`).
+    /// Switch an existing session's model from its next turn.
     SetSessionModel,
     SendMessage,
     /// Read another session's event tail (cross-folder gated like the
-    /// mutating actions; needs peckboard core with
-    /// `peckboard_read_session_events`).
+    /// mutating actions).
     ReadSessionEvents,
     ListSessions,
     CallerScope,
@@ -29,140 +32,146 @@ pub enum HostFn {
     StoreGet,
     StoreList,
     StoreDelete,
-    /// Atomic put-if-absent — the cross-instance lease behind
-    /// `state::with_engine_lock` (0.4.3, needs peckboard ≥ 0.0.189).
+    /// Atomic put-if-absent: the cross-instance lease behind
+    /// `state::try_with_engine_lock`.
     StorePutIfAbsent,
-    // Orchestrator surface (0.4.0): unattended control + pickers.
+    // Orchestrator surface: unattended control + pickers.
     OrchestrateSend,
     OrchestrateCreateSession,
     OrchestrateSetPrompt,
     OrchestrateSessionState,
-    /// Stop a session's agent, transcript kept (0.5.0) — the orchestrator
-    /// delete stops its brain through this.
+    /// Stop a session's agent, transcript kept; the orchestrator delete
+    /// stops its brain through this.
     OrchestrateTerminate,
     CreateSession,
     ListFolders,
     ListModels,
 }
 
-#[cfg(target_arch = "wasm32")]
-mod imp {
-    use super::HostFn;
-    use extism_pdk::*;
-
-    #[host_fn]
-    extern "ExtismHost" {
-        fn peckboard_interrupt_session(input: String) -> String;
-        fn peckboard_terminate_agent(input: String) -> String;
-        fn peckboard_set_session_model(input: String) -> String;
-        fn peckboard_clear_session(input: String) -> String;
-        fn peckboard_read_session_events(input: String) -> String;
-        fn peckboard_list_all_sessions(input: String) -> String;
-        fn peckboard_send_message(input: String) -> String;
-        fn peckboard_caller_scope(input: String) -> String;
-        fn peckboard_ask_user(input: String) -> String;
-        fn peckboard_store_put(input: String) -> String;
-        fn peckboard_store_get(input: String) -> String;
-        fn peckboard_store_list(input: String) -> String;
-        fn peckboard_store_delete(input: String) -> String;
-        fn peckboard_store_put_if_absent(input: String) -> String;
-        fn peckboard_get_answer(input: String) -> String;
-        fn peckboard_orchestrate_send(input: String) -> String;
-        fn peckboard_orchestrate_create_session(input: String) -> String;
-        fn peckboard_orchestrate_set_prompt(input: String) -> String;
-        fn peckboard_orchestrate_session_state(input: String) -> String;
-        fn peckboard_orchestrate_terminate(input: String) -> String;
-        fn peckboard_create_session(input: String) -> String;
-        fn peckboard_list_folders(input: String) -> String;
-        fn peckboard_list_models(input: String) -> String;
-    }
-
-    /// Invoke a host function with a JSON value, parse its JSON reply, and
-    /// surface an `{"error": ...}` envelope (or a trap) as `Err(String)`.
-    pub fn call_host(
-        which: HostFn,
-        input: &serde_json::Value,
-    ) -> Result<serde_json::Value, String> {
-        let s = input.to_string();
-        let out = unsafe {
-            match which {
-                HostFn::InterruptSession => peckboard_interrupt_session(s),
-                HostFn::TerminateAgent => peckboard_terminate_agent(s),
-                HostFn::ClearSession => peckboard_clear_session(s),
-                HostFn::SetSessionModel => peckboard_set_session_model(s),
-                HostFn::ReadSessionEvents => peckboard_read_session_events(s),
-                HostFn::SendMessage => peckboard_send_message(s),
-                HostFn::ListSessions => peckboard_list_all_sessions(s),
-                HostFn::CallerScope => peckboard_caller_scope(s),
-                HostFn::AskUser => peckboard_ask_user(s),
-                HostFn::GetAnswer => peckboard_get_answer(s),
-                HostFn::StorePut => peckboard_store_put(s),
-                HostFn::StoreGet => peckboard_store_get(s),
-                HostFn::StoreList => peckboard_store_list(s),
-                HostFn::StoreDelete => peckboard_store_delete(s),
-                HostFn::StorePutIfAbsent => peckboard_store_put_if_absent(s),
-                HostFn::OrchestrateSend => peckboard_orchestrate_send(s),
-                HostFn::OrchestrateCreateSession => peckboard_orchestrate_create_session(s),
-                HostFn::OrchestrateSetPrompt => peckboard_orchestrate_set_prompt(s),
-                HostFn::OrchestrateSessionState => peckboard_orchestrate_session_state(s),
-                HostFn::OrchestrateTerminate => peckboard_orchestrate_terminate(s),
-                HostFn::CreateSession => peckboard_create_session(s),
-                HostFn::ListFolders => peckboard_list_folders(s),
-                HostFn::ListModels => peckboard_list_models(s),
-            }
+/// Test-side view of the table: the fake host receives calls by these names.
+#[cfg(test)]
+impl HostFn {
+    /// The SDK / contract name (today's `peckboard_*` host function without
+    /// the prefix).
+    pub fn name(self) -> &'static str {
+        match self {
+            HostFn::InterruptSession => "interrupt_session",
+            HostFn::TerminateAgent => "terminate_agent",
+            HostFn::ClearSession => "clear_session",
+            HostFn::SetSessionModel => "set_session_model",
+            HostFn::SendMessage => "send_message",
+            HostFn::ReadSessionEvents => "read_session_events",
+            HostFn::ListSessions => "list_all_sessions",
+            HostFn::CallerScope => "caller_scope",
+            HostFn::AskUser => "ask_user",
+            HostFn::GetAnswer => "get_answer",
+            HostFn::StorePut => "store_put",
+            HostFn::StoreGet => "store_get",
+            HostFn::StoreList => "store_list",
+            HostFn::StoreDelete => "store_delete",
+            HostFn::StorePutIfAbsent => "store_put_if_absent",
+            HostFn::OrchestrateSend => "orchestrate_send",
+            HostFn::OrchestrateCreateSession => "orchestrate_create_session",
+            HostFn::OrchestrateSetPrompt => "orchestrate_set_prompt",
+            HostFn::OrchestrateSessionState => "orchestrate_session_state",
+            HostFn::OrchestrateTerminate => "orchestrate_terminate",
+            HostFn::CreateSession => "create_session",
+            HostFn::ListFolders => "list_folders",
+            HostFn::ListModels => "list_models",
         }
-        .map_err(|e| e.to_string())?;
-        parse_envelope(&out)
     }
 
-    fn parse_envelope(out: &str) -> Result<serde_json::Value, String> {
-        let v: serde_json::Value =
-            serde_json::from_str(out).map_err(|e| format!("host returned invalid json: {e}"))?;
-        if let Some(err) = v.get("error").and_then(|e| e.as_str()) {
-            return Err(err.to_string());
-        }
-        Ok(v)
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-#[cfg(not(target_arch = "wasm32"))]
-mod imp {
-    use super::HostFn;
-
+    /// Every variant (tests: name table vs. the SDK contract).
     #[cfg(test)]
-    pub fn call_host(
-        which: HostFn,
-        input: &serde_json::Value,
-    ) -> Result<serde_json::Value, String> {
-        super::fake::call(which, input)
-    }
+    pub const ALL: &'static [HostFn] = &[
+        HostFn::InterruptSession,
+        HostFn::TerminateAgent,
+        HostFn::ClearSession,
+        HostFn::SetSessionModel,
+        HostFn::SendMessage,
+        HostFn::ReadSessionEvents,
+        HostFn::ListSessions,
+        HostFn::CallerScope,
+        HostFn::AskUser,
+        HostFn::GetAnswer,
+        HostFn::StorePut,
+        HostFn::StoreGet,
+        HostFn::StoreList,
+        HostFn::StoreDelete,
+        HostFn::StorePutIfAbsent,
+        HostFn::OrchestrateSend,
+        HostFn::OrchestrateCreateSession,
+        HostFn::OrchestrateSetPrompt,
+        HostFn::OrchestrateSessionState,
+        HostFn::OrchestrateTerminate,
+        HostFn::CreateSession,
+        HostFn::ListFolders,
+        HostFn::ListModels,
+    ];
+}
 
-    #[cfg(not(test))]
-    pub fn call_host(
-        _which: HostFn,
-        _input: &serde_json::Value,
-    ) -> Result<serde_json::Value, String> {
-        unimplemented!("host calls are only available on wasm32")
+/// Invoke a host function with a JSON value and return its parsed JSON
+/// reply; a denial, a failure or an `{"error": …}` reply is `Err(String)`.
+pub fn call_host(which: HostFn, input: &serde_json::Value) -> Result<serde_json::Value, String> {
+    #[cfg(test)]
+    fake::ensure_installed();
+    match which {
+        HostFn::InterruptSession => host::interrupt_session(input),
+        HostFn::TerminateAgent => host::terminate_agent(input),
+        HostFn::ClearSession => host::clear_session(input),
+        HostFn::SetSessionModel => host::set_session_model(input),
+        HostFn::ReadSessionEvents => host::read_session_events(input),
+        HostFn::SendMessage => host::send_message(input),
+        HostFn::ListSessions => host::list_all_sessions(input),
+        HostFn::CallerScope => host::caller_scope(input),
+        HostFn::AskUser => host::ask_user(input),
+        HostFn::GetAnswer => host::get_answer(input),
+        HostFn::StorePut => host::store_put(input),
+        HostFn::StoreGet => host::store_get(input),
+        HostFn::StoreList => host::store_list(input),
+        HostFn::StoreDelete => host::store_delete(input),
+        HostFn::StorePutIfAbsent => host::store_put_if_absent(input),
+        HostFn::OrchestrateSend => host::orchestrate_send(input),
+        HostFn::OrchestrateCreateSession => host::orchestrate_create_session(input),
+        HostFn::OrchestrateSetPrompt => host::orchestrate_set_prompt(input),
+        HostFn::OrchestrateSessionState => host::orchestrate_session_state(input),
+        HostFn::OrchestrateTerminate => host::orchestrate_terminate(input),
+        HostFn::CreateSession => host::create_session(input),
+        HostFn::ListFolders => host::list_folders(input),
+        HostFn::ListModels => host::list_models(input),
     }
 }
 
-/// In-memory stand-in for the host, per test thread: the document store,
-/// the caller scope, and `ask_user` / `get_answer` (questions are recorded;
-/// a test answers one with [`fake::answer`]). `orchestrate_terminate` calls
-/// are recorded ([`fake::terminated`]) and can be made to fail
-/// ([`fake::fail_terminate`]). Every other host call is an `{ok: true}`
-/// no-op.
-#[cfg(all(test, not(target_arch = "wasm32")))]
+/// Random 32 bits from the host (`wasi:random/random` on `wasm32-wasip2`),
+/// different in every instance of the pool. Used to keep identifiers made
+/// by concurrent instances apart. Falls back to 0 if no entropy is
+/// available (never on a supported host).
+pub fn random_u32() -> u32 {
+    let mut b = [0u8; 4];
+    let _ = getrandom::fill(&mut b);
+    u32::from_le_bytes(b)
+}
+
+/// In-memory stand-in for the host, per test thread, installed as the SDK's
+/// native mock handler ([`fake::ensure_installed`], called by [`call_host`]):
+/// calls arrive by their SDK name, as they would cross the component
+/// boundary. Holds the document store, the caller scope, and `ask_user` /
+/// `get_answer` (questions are recorded; a test answers one with
+/// [`fake::answer`]). `orchestrate_terminate` calls are recorded
+/// ([`fake::terminated`]) and can be made to fail ([`fake::fail_terminate`]);
+/// any function can be denied as a narrower grant would
+/// ([`fake::deny`]). Every other host call is an `{ok: true}` no-op.
+#[cfg(test)]
 pub mod fake {
-    use std::cell::RefCell;
-    use std::collections::BTreeMap;
+    use std::cell::{Cell, RefCell};
+    use std::collections::{BTreeMap, BTreeSet};
 
     use serde_json::{Value, json};
 
     use super::HostFn;
 
     thread_local! {
+        static INSTALLED: Cell<bool> = const { Cell::new(false) };
         static STORE: RefCell<BTreeMap<(String, String), Value>> =
             const { RefCell::new(BTreeMap::new()) };
         static SCOPE: RefCell<Value> = RefCell::new(json!({}));
@@ -173,6 +182,44 @@ pub mod fake {
         static TERMINATED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
         static FAIL_TERMINATE: RefCell<bool> = const { RefCell::new(false) };
         static SESSIONS: RefCell<Vec<Value>> = const { RefCell::new(Vec::new()) };
+        /// SDK names of host functions answered with a denial.
+        static DENIED: RefCell<BTreeSet<String>> = const { RefCell::new(BTreeSet::new()) };
+        /// Every call as (SDK name, input), in order.
+        static CALLS: RefCell<Vec<(String, Value)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Install the fake as this thread's SDK mock handler (once per thread).
+    pub fn ensure_installed() {
+        if INSTALLED.with(|i| i.replace(true)) {
+            return;
+        }
+        peckboard_plugin_sdk::host::mock::set(|name, input| {
+            let input: Value = if input.is_empty() {
+                Value::Null
+            } else {
+                serde_json::from_str(input).map_err(|e| format!("bad input JSON: {e}"))?
+            };
+            CALLS.with(|c| c.borrow_mut().push((name.to_string(), input.clone())));
+            if DENIED.with(|d| d.borrow().contains(name)) {
+                return Err(format!("denied: host function '{name}' is not granted"));
+            }
+            let which = HostFn::ALL
+                .iter()
+                .copied()
+                .find(|h| h.name() == name)
+                .ok_or_else(|| format!("fake host: unexpected host function '{name}'"))?;
+            call(which, &input).map(|v| v.to_string())
+        });
+    }
+
+    /// Answer calls to the host function `name` (SDK name) with a denial.
+    pub fn deny(name: &str) {
+        DENIED.with(|d| d.borrow_mut().insert(name.to_string()));
+    }
+
+    /// SDK names of every host call made on this thread so far.
+    pub fn call_names() -> Vec<String> {
+        CALLS.with(|c| c.borrow().iter().map(|(n, _)| n.clone()).collect())
     }
 
     pub fn set_caller(session_id: &str, folder_id: &str) {
@@ -301,5 +348,3 @@ pub mod fake {
         })
     }
 }
-
-pub use imp::call_host;

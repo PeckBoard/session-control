@@ -2,10 +2,10 @@
 //!
 //! Everything durable lives in the plugin document store:
 //! - `orchestrators/<id>` — one [`Orchestrator`] per record.
-//! - `engine/clock` — the last `timer.tick` timestamp. wasm32-unknown-unknown
-//!   has no time source, so "now" is always host-supplied; hooks that carry no
-//!   timestamp (tool invokes, `session.agent.ended`) read this instead, at
-//!   ~30s granularity.
+//! - `engine/clock` — the last `timer.tick` timestamp. "Now" is always
+//!   host-supplied (kept from the Extism build, which had no time source);
+//!   hooks that carry no timestamp (tool invokes, `session.agent.ended`) read
+//!   this instead, at ~30s granularity.
 //! - `engine/pause_all` — the global kill switch.
 //! - `busy/<session_id>` — best-effort busy map: set when the engine sends (or
 //!   `session.message.before` fires), cleared on `session.agent.ended`, and
@@ -342,19 +342,18 @@ const ENGINE_LOCK_KEY: &str = "engine";
 /// A trapped or timed-out holder leaks the lease for at most this long;
 /// well above the plugin's call budget, so a live holder is never stolen.
 const ENGINE_LOCK_TTL_SECS: u64 = 60;
-
 /// One global mutex around every orchestrator-document read→modify→write.
 /// With manifest `concurrency` > 1 the host runs this plugin's calls on
-/// several wasm instances at once; guest memory can't lock across them, so
-/// mutual exclusion rides on the host store's atomic put-if-absent
-/// (peckboard ≥ 0.0.189). Every RMW cycle — engine ticks, page mutations,
-/// brain tools — goes through here; reads stay lock-free.
+/// several instances at once; guest memory can't lock across them, so
+/// mutual exclusion rides on the host store's atomic put-if-absent. Every
+/// RMW cycle — engine ticks, page mutations, brain tools — goes through
+/// here; reads stay lock-free.
 ///
 /// `Ok(None)` = contended: the caller skips (engine — the next tick
 /// retries) or reports "busy" (page routes, tools). `f` must LOAD the
 /// documents it mutates inside the closure — state read before the lease
-/// was acquired may already be stale.
-#[cfg(target_arch = "wasm32")]
+/// was acquired may already be stale. Not re-entrant: a nested call is
+/// contended.
 pub fn try_with_engine_lock<T>(f: impl FnOnce() -> Result<T, String>) -> Result<Option<T>, String> {
     let acquired = call_host(
         HostFn::StorePutIfAbsent,
@@ -375,13 +374,6 @@ pub fn try_with_engine_lock<T>(f: impl FnOnce() -> Result<T, String>) -> Result<
     let _ = store_delete(LOCK_COLLECTION, ENGINE_LOCK_KEY);
     out.map(Some)
 }
-
-/// Host builds (unit tests) are single-threaded pure logic — no lease.
-#[cfg(not(target_arch = "wasm32"))]
-pub fn try_with_engine_lock<T>(f: impl FnOnce() -> Result<T, String>) -> Result<Option<T>, String> {
-    f().map(Some)
-}
-
 /// The user-facing form of lease contention on interactive surfaces.
 pub const BUSY_MSG: &str = "another orchestrator update is in flight — try again in a moment";
 
@@ -485,6 +477,37 @@ pub fn is_busy(session_id: &str, now: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The lease is a store document: held while `f` runs (a second
+    /// instance — here a nested call — is contended), released afterwards,
+    /// also when `f` fails.
+    #[test]
+    fn engine_lease_excludes_and_releases() {
+        let nested = try_with_engine_lock(|| {
+            assert!(store_get(LOCK_COLLECTION, ENGINE_LOCK_KEY)?.is_some());
+            try_with_engine_lock(|| Ok(()))
+        })
+        .unwrap();
+        assert_eq!(nested, Some(None), "held lease is contended");
+        assert!(
+            store_get(LOCK_COLLECTION, ENGINE_LOCK_KEY)
+                .unwrap()
+                .is_none()
+        );
+
+        let failed: Result<Option<()>, String> = try_with_engine_lock(|| Err("boom".into()));
+        assert_eq!(failed.unwrap_err(), "boom");
+        assert_eq!(try_with_engine_lock(|| Ok(7)).unwrap(), Some(7));
+    }
+
+    /// A store without put-if-absent (narrower grant) fails the call
+    /// instead of running unlocked.
+    #[test]
+    fn engine_lease_denied_is_an_error() {
+        crate::host::fake::deny("store_put_if_absent");
+        let r = try_with_engine_lock(|| Ok(()));
+        assert!(r.unwrap_err().starts_with("denied:"));
+    }
 
     #[test]
     fn orchestrator_defaults_fill_from_minimal_json() {

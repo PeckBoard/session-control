@@ -315,15 +315,16 @@ fn store_delete(collection: &str, key: &str) -> Result<(), String> {
 pub const TOKEN_SEQ_COLLECTION: &str = "approval_token_seq";
 
 fn new_token(caller: &str, target: &str) -> String {
-    // Opaque correlation id. Avoid `SystemTime` — it traps on
-    // wasm32-unknown-unknown without WASI. Tokens must never repeat one an
-    // older prompt in the session's event log already carries:
-    // `peckboard_get_answer` resolves a token to the FIRST question holding
-    // it, so a reused token reads that old question (its stale answer, or
-    // "pending" forever) instead of the prompt the user is looking at. A
-    // per-instance counter alone repeats after every restart / reload and
-    // across pooled instances (manifest `concurrency`), so it is paired with
-    // a sequence persisted in the store, which survives both.
+    // Opaque correlation id. Tokens must never repeat one an older prompt in
+    // the session's event log already carries: `get_answer` resolves a token
+    // to the FIRST question holding it, so a reused token reads that old
+    // question (its stale answer, or "pending" forever) instead of the
+    // prompt the user is looking at. A per-instance counter alone repeats
+    // after every restart / reload and across pooled instances (manifest
+    // `concurrency`), so it is paired with a sequence persisted in the store,
+    // which survives both. The persisted read→write is not leased, so two
+    // instances can read the same value; the random suffix (per-instance
+    // host entropy) keeps their tokens apart.
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(1);
     let n = SEQ.fetch_add(1, Ordering::Relaxed);
@@ -334,7 +335,10 @@ fn new_token(caller: &str, target: &str) -> String {
         .unwrap_or(0)
         + 1;
     let _ = store_put(TOKEN_SEQ_COLLECTION, "next", json!({ "n": persisted }));
-    format!("sc-{caller}-{target}-{persisted}-{n}")
+    format!(
+        "sc-{caller}-{target}-{persisted}-{n}-{:08x}",
+        crate::host::random_u32()
+    )
 }
 
 #[cfg(test)]

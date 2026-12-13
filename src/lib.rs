@@ -1,4 +1,4 @@
-//! Peckboard session-control plugin (WASM / Extism).
+//! Peckboard session-control plugin (WebAssembly component, Rust SDK).
 //!
 //! Two surfaces:
 //!
@@ -25,13 +25,21 @@
 //! create/update/delete code. Create, delete, and widening updates ask the
 //! user (*Approve once* / *Deny*).
 //!
-//! ## Plugin interface
+//! ## Plugin Interface
 //!
-//! Core expects four exports (`peckboard/src/plugin/manager.rs`):
-//! - `manifest` — declares the hooks handled, MCP tools, and UI surfaces.
-//! - `init` — called once on load with the plugin's config block; a no-op here.
-//! - `handle` — called per hook with `{ "hook", "payload" }`; returns a Verdict.
-//! - `shutdown` — teardown; a no-op here.
+//! A component of the world `peckboard:plugin@1.0.0`, built for
+//! `wasm32-wasip2` and packed with `manifest.json` (hooks, MCP tools,
+//! routes, sidebar item, capabilities) by `peck-plugin pack`:
+//! - `setup` / `shutdown` — no-ops here.
+//! - `handle(hook, payload)` — one hook delivery; returns a verdict.
+//!
+//! ## State
+//!
+//! The host runs up to `concurrency` (4) instances of this component at
+//! once, each with its own memory. All shared state lives in the plugin's
+//! store; every orchestrator read→modify→write holds the store lease of
+//! `state::try_with_engine_lock`. Instance memory holds nothing but
+//! per-call values (see `design/plugin-runtime/port-notes/session-control.md`).
 
 #![cfg_attr(not(target_arch = "wasm32"), allow(dead_code, unused_imports))]
 
@@ -39,47 +47,35 @@ mod authorize;
 mod control;
 mod engine;
 mod host;
+#[cfg(test)]
 mod manifest;
 mod orch_admin;
 mod orch_tools;
 mod page;
 mod state;
-
-use serde::Deserialize;
+use peckboard_plugin_sdk::Verdict;
 
 #[cfg(target_arch = "wasm32")]
 mod entry {
-    use super::*;
-    use extism_pdk::*;
+    use peckboard_plugin_sdk::{Plugin, export_plugin};
 
-    #[plugin_fn]
-    pub fn manifest() -> FnResult<String> {
-        Ok(crate::manifest::manifest_json())
+    struct SessionControl;
+
+    impl Plugin for SessionControl {
+        fn handle(hook: String, payload: String) -> Result<String, String> {
+            Ok(super::dispatch_hook(&hook, super::parse_payload(&payload)?))
+        }
     }
 
-    #[plugin_fn]
-    pub fn init(_config: String) -> FnResult<String> {
-        Ok(serde_json::json!({ "ok": true }).to_string())
-    }
-
-    #[plugin_fn]
-    pub fn shutdown() -> FnResult<String> {
-        Ok(serde_json::json!({ "ok": true }).to_string())
-    }
-
-    #[plugin_fn]
-    pub fn handle(input: String) -> FnResult<String> {
-        let call: HookCall = serde_json::from_str(&input)?;
-        Ok(dispatch_hook(&call.hook, call.payload))
-    }
+    export_plugin!(SessionControl);
 }
 
-/// The `{ "hook", "payload" }` envelope core passes to `handle`.
-#[derive(Debug, Deserialize)]
-struct HookCall {
-    hook: String,
-    #[serde(default)]
-    payload: serde_json::Value,
+/// The hook payload as JSON; an empty payload is `null`.
+fn parse_payload(payload: &str) -> Result<serde_json::Value, String> {
+    if payload.trim().is_empty() {
+        return Ok(serde_json::Value::Null);
+    }
+    serde_json::from_str(payload).map_err(|e| format!("invalid hook payload: {e}"))
 }
 
 /// Route one hook dispatch. Engine hooks are notifications — their errors
@@ -185,13 +181,115 @@ fn handle_invoke(payload: serde_json::Value) -> String {
 }
 
 fn allow(value: serde_json::Value) -> String {
-    serde_json::json!({ "verdict": "allow", "payload": value }).to_string()
+    Verdict::allow_with(value).to_json()
 }
 
 fn cancel(reason: &str) -> String {
-    serde_json::json!({ "verdict": "cancel", "reason": reason }).to_string()
+    Verdict::cancel(reason).to_json()
 }
 
 fn skip() -> String {
-    serde_json::json!({ "verdict": "skip" }).to_string()
+    Verdict::skip().to_json()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host::fake;
+    use serde_json::{Value, json};
+
+    fn deliver(hook: &str, payload: Value) -> Value {
+        let out = dispatch_hook(hook, parse_payload(&payload.to_string()).unwrap());
+        serde_json::from_str(&out).unwrap()
+    }
+
+    #[test]
+    fn payload_parsing() {
+        assert_eq!(parse_payload("").unwrap(), Value::Null);
+        assert_eq!(parse_payload("{\"a\":1}").unwrap()["a"], 1);
+        assert!(
+            parse_payload("{")
+                .unwrap_err()
+                .contains("invalid hook payload")
+        );
+    }
+
+    #[test]
+    fn verdict_wire_shape_is_unchanged() {
+        assert_eq!(
+            allow(json!({ "x": 1 })),
+            r#"{"verdict":"allow","payload":{"x":1}}"#
+        );
+        assert_eq!(cancel("no"), r#"{"verdict":"cancel","reason":"no"}"#);
+        assert_eq!(skip(), r#"{"verdict":"skip"}"#);
+    }
+
+    #[test]
+    fn unknown_tool_and_hook() {
+        let v = deliver(
+            "mcp.tool.invoke",
+            json!({ "tool": "nope", "arguments": {} }),
+        );
+        assert_eq!(v["verdict"], "cancel");
+        assert!(v["reason"].as_str().unwrap().contains("'nope'"));
+        assert_eq!(deliver("card.step.after", json!({}))["verdict"], "skip");
+    }
+
+    #[test]
+    fn find_session_goes_through_the_sdk_host() {
+        fake::add_session("s1", "Alpha", "f1");
+        let v = deliver(
+            "mcp.tool.invoke",
+            json!({ "tool": "find_session", "arguments": { "query": "alpha" } }),
+        );
+        assert_eq!(v["verdict"], "allow", "{v}");
+        assert!(fake::call_names().contains(&"list_all_sessions".to_string()));
+    }
+
+    /// A narrower grant (no `sessions-control`) surfaces as a tool error,
+    /// never as a trap or an allow.
+    #[test]
+    fn denied_host_call_becomes_a_tool_error() {
+        fake::set_caller("c1", "f1");
+        fake::add_session("t1", "Target", "f1");
+        fake::deny("interrupt_session");
+        let v = deliver(
+            "mcp.tool.invoke",
+            json!({ "tool": "interrupt_session", "arguments": { "session_id": "t1" } }),
+        );
+        assert_eq!(v["verdict"], "cancel", "{v}");
+        assert!(v["reason"].as_str().unwrap().starts_with("denied:"), "{v}");
+    }
+
+    #[test]
+    fn notification_hooks_report_errors_in_an_allow() {
+        fake::deny("store_get");
+        fake::deny("store_list");
+        let v = deliver("timer.tick", json!({ "now": "2026-12-13T10:00:00Z" }));
+        assert_eq!(v["verdict"], "allow", "{v}");
+        assert_eq!(
+            deliver("session.message.before", json!({ "session_id": "s" }))["verdict"],
+            "skip"
+        );
+    }
+
+    #[test]
+    fn page_routes_are_served() {
+        let v = deliver(
+            "http.request.before",
+            json!({ "method": "GET", "path": page::PAGE_PATH }),
+        );
+        assert_eq!(v["payload"]["status"], 200, "{v}");
+        let v = deliver(
+            "http.request.authed",
+            json!({ "method": "GET", "path": "/api/plugin-ui/session-control/orchestrators" }),
+        );
+        assert_eq!(v["payload"]["status"], 200, "{v}");
+        let v = deliver(
+            "http.request.authed",
+            json!({ "method": "GET", "path": "/api/plugin-ui/session-control/pickers" }),
+        );
+        assert_eq!(v["payload"]["status"], 200, "{v}");
+        assert!(fake::call_names().contains(&"list_models".to_string()));
+    }
 }
